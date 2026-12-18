@@ -29,6 +29,15 @@ Config:
 You can still set `projectId` explicitly if the zone lives outside the default project.
 Future multi-project support will likely add aliases/selection for non-default project setups; until then, direct `projectId` remains the supported way to target a specific project.
 
+The Secret is read on every Present/CleanUp, and the login is cached per
+credentials: a rotated Secret is used with the next challenge, no restart
+needed. A session the API refuses (expired, identity revoked) is replaced by
+one new login.
+
+Several challenges for the same name (wildcard and apex of one certificate)
+can be presented at the same time: each value is added and removed on its
+own, other values of the TXT record set stay untouched.
+
 Auth secret values:
 - username: API key id
 - password: API key secret

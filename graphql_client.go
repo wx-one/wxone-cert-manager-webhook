@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 )
+
+// errUnauthorized: the session cookie is no longer accepted (expired, or
+// the identity it belongs to was rotated away); a new login is needed.
+var errUnauthorized = errors.New("unauthorized")
 
 type gqlReq struct {
 	Query     string         `json:"query"`
@@ -162,6 +167,10 @@ func (c *wxOneClient) gql(
 	defer resp.Body.Close()
 
 	rb, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("graphql http %d: %s: %w",
+			resp.StatusCode, string(rb), errUnauthorized)
+	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("graphql http %d: %s",
 			resp.StatusCode, string(rb))
@@ -180,6 +189,11 @@ func (c *wxOneClient) gql(
 	return json.Unmarshal(gr.Data, out)
 }
 
+// EnsureTXT makes sure token is one of the TXT values of name. The value is
+// added on the server side (add: true), never by writing back a list read
+// before: cert-manager presents the challenges of a wildcard and its apex
+// at the same time for the same name, and a read-modify-write of the whole
+// record set would let one of them drop the other's value.
 func (c *wxOneClient) EnsureTXT(
 	ctx context.Context,
 	projectID string,
@@ -192,24 +206,22 @@ func (c *wxOneClient) EnsureTXT(
 	if err != nil {
 		return err
 	}
-
-	values := []string{token}
-	if rr != nil && len(rr.Records) > 0 {
-		seen := map[string]bool{}
+	if rr != nil {
 		for _, v := range rr.Records {
-			seen[v] = true
+			if txtValue(v) == token {
+				return nil
+			}
 		}
-		if !seen[token] {
-			values = append(rr.Records, token)
-		} else {
-			values = rr.Records
+		if rr.TTL > 0 {
+			ttl = rr.TTL
 		}
-		ttl = rr.TTL
 	}
-
-	return c.UpsertTXT(ctx, projectID, zoneID, name, ttl, values)
+	return c.UpsertTXT(ctx, projectID, zoneID, name, ttl, []string{token}, true)
 }
 
+// RemoveTXT removes token from the TXT values of name and leaves every other
+// value alone: the API deletes only the listed values (and the record set
+// once none is left).
 func (c *wxOneClient) RemoveTXT(
 	ctx context.Context,
 	projectID string,
@@ -221,21 +233,24 @@ func (c *wxOneClient) RemoveTXT(
 	if err != nil {
 		return err
 	}
-	if rr == nil || len(rr.Records) == 0 {
+	if rr == nil {
 		return nil
 	}
-
-	remain := make([]string, 0, len(rr.Records))
 	for _, v := range rr.Records {
-		if v != token {
-			remain = append(remain, v)
+		if txtValue(v) == token {
+			return c.DeleteRRset(ctx, projectID, zoneID, name, "TXT", []string{v})
 		}
 	}
+	return nil
+}
 
-	if len(remain) == 0 {
-		return c.DeleteRRset(ctx, projectID, zoneID, name, "TXT", rr.Records)
+// txtValue is a TXT value without the quotes a zone may show it with.
+func txtValue(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 && strings.HasPrefix(v, "\"") && strings.HasSuffix(v, "\"") {
+		return v[1 : len(v)-1]
 	}
-	return c.UpsertTXT(ctx, projectID, zoneID, name, rr.TTL, remain)
+	return v
 }
 
 func (c *wxOneClient) UpsertTXT(
@@ -245,6 +260,7 @@ func (c *wxOneClient) UpsertTXT(
 	name string,
 	ttl int,
 	values []string,
+	add bool,
 ) error {
 	q := `
 mutation Upsert(
@@ -252,7 +268,8 @@ mutation Upsert(
   $zoneId: UUID!,
   $name: String!,
   $ttl: Int,
-  $records: [String!]!
+  $records: [String!]!,
+  $add: Boolean
 ) {
   upsertDomainZoneRRset(
     projectId: $projectId,
@@ -260,7 +277,8 @@ mutation Upsert(
     name: $name,
     type: TXT,
     ttl: $ttl,
-    records: $records
+    records: $records,
+    add: $add
   ) {
     code
     err
@@ -273,6 +291,7 @@ mutation Upsert(
 		"name":      name,
 		"ttl":       ttl,
 		"records":   values,
+		"add":       add,
 	}
 
 	var out struct {

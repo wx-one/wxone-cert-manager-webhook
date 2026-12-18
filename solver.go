@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -16,10 +19,17 @@ import (
 )
 
 type wx1Solver struct {
-	kube          kubernetes.Interface
-	authMu        sync.Mutex
-	authCookie    string
-	authExpiresAt time.Time
+	kube   kubernetes.Interface
+	authMu sync.Mutex
+	// login cookies by host + credentials: a rotated Secret (or an issuer
+	// with other credentials) gets its own login instead of a cookie of the
+	// identity before it
+	auth map[string]authEntry
+}
+
+type authEntry struct {
+	cookie    string
+	expiresAt time.Time
 }
 
 func (s *wx1Solver) Name() string {
@@ -50,149 +60,93 @@ func (s *wx1Solver) Initialize(cfg *rest.Config, _ <-chan struct{}) error {
 	return nil
 }
 
+// tenant the login hashes the password with (as the console does)
+const tenant = "wizardtales.com"
+
 func (s *wx1Solver) Present(ch *webhookapi.ChallengeRequest) error {
 	cfg, err := loadConfig(ch.Config, ch.ResourceNamespace)
 	if err != nil {
 		return err
 	}
-
-	username, password, err := s.readCreds(cfg.AuthSecretRef)
-	if err != nil {
-		return err
-	}
-
-	ttl, err := parseAuthCacheTTL(cfg.AuthCacheTTL)
-	if err != nil {
-		return err
-	}
-
-	cli, err := s.authedClient(context.Background(), cfg.Host, "wizardtales.com", username, password, ttl)
-	if err != nil {
-		return err
-	}
-
-	projectId, err := resolveProjectID(cli, cfg.ProjectID)
-	if err != nil {
-		return err
-	}
-
-	fqdn := strings.TrimSuffix(ch.ResolvedFQDN, ".")
-	if fqdn == "" {
-		return fmt.Errorf("empty ResolvedFQDN")
-	}
-
-	domain := strings.TrimPrefix(fqdn, "_acme-challenge.")
-
-	zoneId := cfg.ZoneID
-	var zone *domainZone
-	if zoneId == "" {
-		zones, err := cli.GetDomainZones(context.Background(), projectId)
+	return s.withClient(cfg, func(cli *wxOneClient) error {
+		projectID, zone, relName, err := s.locate(cli, cfg, ch.ResolvedFQDN)
 		if err != nil {
 			return err
 		}
-		for i, z := range zones {
-			if z.Domain == domain || strings.HasSuffix(domain, "."+z.Domain) {
-				zone = &zones[i]
-				break
-			}
-		}
-		if zone == nil {
-			return fmt.Errorf("no matching zone found for domain %s", domain)
-		}
-		zoneId = zone.ID
-	} else {
-		zones, err := cli.GetDomainZone(context.Background(), projectId, zoneId)
-		if err != nil {
-			return err
-		}
-		zone = &zones
-	}
-
-	relName, err := relativeRecordName(fqdn, zone.Domain)
-	if err != nil {
-		return err
-	}
-
-	return cli.EnsureTXT(
-		context.Background(),
-		projectId,
-		zoneId,
-		relName,
-		60,
-		ch.Key,
-	)
+		return cli.EnsureTXT(context.Background(), projectID, zone.ID, relName, 60, ch.Key)
+	})
 }
 
 func (s *wx1Solver) CleanUp(ch *webhookapi.ChallengeRequest) error {
+	if strings.TrimSuffix(ch.ResolvedFQDN, ".") == "" {
+		return nil
+	}
 	cfg, err := loadConfig(ch.Config, ch.ResourceNamespace)
 	if err != nil {
 		return err
 	}
+	return s.withClient(cfg, func(cli *wxOneClient) error {
+		projectID, zone, relName, err := s.locate(cli, cfg, ch.ResolvedFQDN)
+		if err != nil {
+			return err
+		}
+		return cli.RemoveTXT(context.Background(), projectID, zone.ID, relName, ch.Key)
+	})
+}
 
-	username, password, err := s.readCreds(cfg.AuthSecretRef)
-	if err != nil {
-		return err
-	}
-
-	ttl, err := parseAuthCacheTTL(cfg.AuthCacheTTL)
-	if err != nil {
-		return err
-	}
-
-	cli, err := s.authedClient(context.Background(), cfg.Host, "wizardtales.com", username, password, ttl)
-	if err != nil {
-		return err
-	}
-
-	projectId, err := resolveProjectID(cli, cfg.ProjectID)
-	if err != nil {
-		return err
-	}
-
-	fqdn := strings.TrimSuffix(ch.ResolvedFQDN, ".")
+// locate finds the project, the zone holding the challenge name (the one
+// configured, or the project's zone with the longest matching suffix) and
+// the record name relative to it.
+func (s *wx1Solver) locate(cli *wxOneClient, cfg *solverConfig, resolvedFQDN string) (string, domainZone, string, error) {
+	fqdn := strings.TrimSuffix(resolvedFQDN, ".")
 	if fqdn == "" {
-		return nil
+		return "", domainZone{}, "", fmt.Errorf("empty ResolvedFQDN")
 	}
-
-	domain := strings.TrimPrefix(fqdn, "_acme-challenge.")
-
-	zoneId := cfg.ZoneID
-	var zone *domainZone
-	if zoneId == "" {
-		zones, err := cli.GetDomainZones(context.Background(), projectId)
+	projectID, err := resolveProjectID(cli, cfg.ProjectID)
+	if err != nil {
+		return "", domainZone{}, "", err
+	}
+	var zone domainZone
+	if cfg.ZoneID != "" {
+		zone, err = cli.GetDomainZone(context.Background(), projectID, cfg.ZoneID)
 		if err != nil {
-			return err
+			return "", domainZone{}, "", err
 		}
-		for i, z := range zones {
-			if z.Domain == domain || strings.HasSuffix(domain, "."+z.Domain) {
-				zone = &zones[i]
-				break
-			}
-		}
-		if zone == nil {
-			return fmt.Errorf("no matching zone found for domain %s", domain)
-		}
-		zoneId = zone.ID
 	} else {
-		z, err := cli.GetDomainZone(context.Background(), projectId, zoneId)
+		zones, err := cli.GetDomainZones(context.Background(), projectID)
 		if err != nil {
-			return err
+			return "", domainZone{}, "", err
 		}
-		zone = &z
+		m := matchZone(fqdn, zones)
+		if m == nil {
+			return "", domainZone{}, "", fmt.Errorf("no matching zone found for %s", fqdn)
+		}
+		zone = *m
 	}
-
 	relName, err := relativeRecordName(fqdn, zone.Domain)
 	if err != nil {
-		return err
+		return "", domainZone{}, "", err
 	}
+	return projectID, zone, relName, nil
+}
 
-	return cli.RemoveTXT(
-		context.Background(),
-		projectId,
-		zoneId,
-		relName,
-		ch.Key,
-	)
+// matchZone is the zone with the longest suffix of name (sub.example.com
+// before example.com when a project has both).
+func matchZone(name string, zones []domainZone) *domainZone {
+	var best *domainZone
+	for i, z := range zones {
+		d := strings.TrimSuffix(strings.ToLower(z.Domain), ".")
+		if d == "" {
+			continue
+		}
+		n := strings.ToLower(name)
+		if n == d || strings.HasSuffix(n, "."+d) {
+			if best == nil || len(d) > len(strings.TrimSuffix(best.Domain, ".")) {
+				best = &zones[i]
+			}
+		}
+	}
+	return best
 }
 
 func loadConfig(cfgJSON *apiextensionsv1.JSON, fallbackNS string) (*solverConfig, error) {
@@ -245,13 +199,19 @@ func parseAuthCacheTTL(v string) (time.Duration, error) {
 	return ttl, nil
 }
 
+func authKey(host, tenant, username, password string) string {
+	h := sha256.Sum256([]byte(host + "\x00" + tenant + "\x00" + username + "\x00" + password))
+	return hex.EncodeToString(h[:])
+}
+
 func (s *wx1Solver) authedClient(ctx context.Context, host, tenant, username, password string, ttl time.Duration) (*wxOneClient, error) {
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
 
-	if s.authCookie != "" && time.Now().Before(s.authExpiresAt) {
+	key := authKey(host, tenant, username, password)
+	if e, ok := s.auth[key]; ok && time.Now().Before(e.expiresAt) {
 		cli := newWxOneClient(host, tenant)
-		cli.cookie = s.authCookie
+		cli.cookie = e.cookie
 		return cli, nil
 	}
 
@@ -259,9 +219,43 @@ func (s *wx1Solver) authedClient(ctx context.Context, host, tenant, username, pa
 	if err := cli.Login(ctx, username, password); err != nil {
 		return nil, err
 	}
-	s.authCookie = cli.cookie
-	s.authExpiresAt = time.Now().Add(ttl)
+	// only the current credentials are kept: after a rotation the cookie of
+	// the old identity is dropped with the next login
+	s.auth = map[string]authEntry{key: {cookie: cli.cookie, expiresAt: time.Now().Add(ttl)}}
 	return cli, nil
+}
+
+// forgetAuth drops a cookie the API no longer accepts.
+func (s *wx1Solver) forgetAuth(host, tenant, username, password string) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	delete(s.auth, authKey(host, tenant, username, password))
+}
+
+// withClient runs fn with a logged-in client for the issuer's config; the
+// credentials are read from the Secret on every call, and a session the API
+// refuses is replaced by a new login once.
+func (s *wx1Solver) withClient(cfg *solverConfig, fn func(*wxOneClient) error) error {
+	username, password, err := s.readCreds(cfg.AuthSecretRef)
+	if err != nil {
+		return err
+	}
+	ttl, err := parseAuthCacheTTL(cfg.AuthCacheTTL)
+	if err != nil {
+		return err
+	}
+	for attempt := 0; ; attempt++ {
+		cli, err := s.authedClient(context.Background(), cfg.Host, tenant, username, password, ttl)
+		if err != nil {
+			return err
+		}
+		err = fn(cli)
+		if attempt == 0 && errors.Is(err, errUnauthorized) {
+			s.forgetAuth(cfg.Host, tenant, username, password)
+			continue
+		}
+		return err
+	}
 }
 
 func resolveProjectID(cli *wxOneClient, projectID string) (string, error) {
