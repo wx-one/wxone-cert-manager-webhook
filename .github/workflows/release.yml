@@ -1,16 +1,16 @@
-# CI and release of the docker.io/wxone/cert-manager-webhook-wxone image.
+# CI and release of the ghcr.io/wx-one/cert-manager-webhook-wxone image.
 #
 # pull requests and pushes to master: go vet, go test and an image build
 #   without push.
 # tags (plain semver, e.g. 0.10.1):
-#   build and push docker.io/wxone/cert-manager-webhook-wxone:<tag> (linux/amd64)
+#   build and push ghcr.io/wx-one/cert-manager-webhook-wxone:<tag> (linux/amd64)
 #   with BuildKit SBOM and provenance attestations, sign the digest with
 #   cosign (keyless, GitHub OIDC), and create a GitHub Release for the tag
 #   with an SPDX JSON SBOM attached. "latest" is moved only for tags without
 #   a pre-release suffix whose commit is on master.
 #
-# Required repository secrets: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN (Docker Hub
-# access token with read/write on the wxone/cert-manager-webhook-wxone repository).
+# Pushes to the GitHub Container Registry with the workflow's own token
+# (packages: write); no repository secrets needed.
 name: release
 
 on:
@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 env:
-  IMAGE: docker.io/wxone/cert-manager-webhook-wxone
+  IMAGE: ghcr.io/wx-one/cert-manager-webhook-wxone
 
 jobs:
   test:
@@ -66,6 +66,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write # create the GitHub Release and upload the SBOM
+      packages: write # push the image and its attestations to ghcr.io
       id-token: write # cosign keyless signing
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,8 +101,9 @@ jobs:
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
 
       - id: build
         name: Build and push
